@@ -365,8 +365,8 @@ Refusals are checked in roughly this order; fix the first one you hit.
 | `e911_required` | 428 | No emergency address on the `from` number | `POST /voice/numbers/:number/emergency-address` |
 | `insufficient_credits` | 402 | Below one minute at 10 credits (`creditsNeeded`, `currentBalance` included) | Top up credits |
 | `lines_busy` | 409 | All the workspace's lines are in use | Retry with backoff |
-| `daily_call_limit` | 429 | Today's calling limit reached | Try again tomorrow |
-| `rate_limit_exceeded` | 429 | More than 10 creates a minute, or the key limit | Slow down; honour `X-RateLimit-*` |
+| `daily_call_limit` | 429 | Today's calling limit reached; `limit` `from_number` when calling guardrails cap the `from` number's calls for the UTC day | Try again tomorrow, or after `retryAt`; or call from another number |
+| `rate_limit_exceeded` | 429 | More than 10 creates a minute, the key limit, or calling guardrails (`limit` `calls_per_second` or `concurrent_dials`) | Slow down; wait `retryAfter` seconds, honour `X-RateLimit-*` |
 | `agent_kind_unsupported` | 409 | The agent's `kind` is `sip` or `websocket`, which answer incoming calls only | Place the call with a `sendly` or `custom_llm` agent |
 | `call_not_found` | 404 | Not this workspace's call (get, hangup, transfer, recording) | Check the id |
 | `transfer_to_required` | 400 | Transfer without `to`, and the agent has no transfer number | Pass `to`, or set `tools.transferTo` on the agent |
