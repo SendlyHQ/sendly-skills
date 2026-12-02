@@ -143,6 +143,8 @@ curl -X POST https://sendly.live/api/v1/calls \
   "creditsCharged": 0,
   "billing": "metered",
   "hangupClass": null,
+  "endReason": null,
+  "sipCode": null,
   "recordingStatus": null,
   "metadata": { "crmId": "lead_8812" }
 }
@@ -158,6 +160,8 @@ curl https://sendly.live/api/v1/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f \
 ```
 
 `status` moves `ringing` → `active` (when answered; `answeredAt` is set) → one terminal value: `completed`, `no_answer`, `busy`, `cancelled`, `declined`, `failed`. Once terminal, `endedAt`, `durationSecs`, `creditsCharged` are final, `billing` becomes `settled`, and `hangupClass` says why it ended (`normal`, `callee_hung_up` or `agent_caller_left` when the other party hung up, `agent_agent_hangup` when the agent decided the conversation was over, `ring_timeout`, `callee_busy`, `credits_exhausted`, `max_duration` at the 60 minute ceiling, `transferred` when the agent connected the caller to its transfer number, `voicemail` when an outbound agent call reached voicemail and left a message, `voicemail_unavailable` when the mailbox could not take one, and so on; anything unrecognised reads `ended`).
+
+`endReason` says how the call ended on the phone network (`completed`, `busy`, `declined`, `no_answer`, `unavailable`, `invalid_number`, `blocked`, `rejected`, `network_error`, `cancelled`, `not_placed` or `ended`; `null` while live), and `sipCode` is the network's final response code when an outgoing call was not answered (486 busy, 480 unavailable, 608 refused as suspected spam). Many `blocked` calls, or a falling answer rate, mean a number is likely labelled as spam: slow down, spread calls across more numbers, and watch the `number.health_changed` webhook (preview, behind the `number_health` flag), which reports each calling number as `healthy`, `at_risk` or `likely_flagged`.
 
 Agent-handled calls also return `transcript`: an array of `{ "speaker": "caller" | "agent", "text": "…", "atMs": 12345 }` (empty until someone speaks). `agent` is the agent and `caller` is the other party, on calls you place as well as calls you receive. It is only on the retrieve route, never on the list.
 
