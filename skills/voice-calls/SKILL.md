@@ -11,7 +11,7 @@ A voice-enabled Sendly number can place a phone call that one of the workspace's
 
 ## The four rules that shape everything
 
-1. **An API call is always answered by an agent.** There is no human on your side of the line, so `agentId` is required (`400 agent_required` without it). The agent speaks first, using its instructions plus the `context` you pass for this call.
+1. **An API call is answered by an agent unless a person takes it.** `agentId` is required (`400 agent_required` without it), and the agent speaks first, using its instructions plus the `context` you pass for this call. The one exception is click-to-call (below): send `connect` instead of `agentId` and a person on the team takes the call.
 2. **US and Canada only, E.164 only.** `to` must look like `+15125550123`; anything else is `400 invalid_number` or `400 destination_not_supported`. 911 and other short service codes cannot be dialled (`400 invalid_number`): Sendly can't reach emergency services at all. Calls placed here always go over the phone network: leave `channel` out or send `"phone"`; any other value is `400 invalid_request`.
 3. **Calls are prepaid per started minute.** An agent-handled outbound call costs 10 credits a minute (2 for the call, 8 for the agent; 1 credit = $0.01). You need at least one minute in the balance to start (`402 insufficient_credits`); if the balance runs out mid-call the call ends with `hangupClass: "credits_exhausted"`. Unanswered calls cost nothing.
 4. **The from number needs an emergency address.** US law requires one before the number can place calls; without it you get `428 e911_required`. Only US and Canadian local numbers can call out; toll-free numbers receive calls only. Register it with `POST /api/v1/voice/numbers/:number/emergency-address` (see below) or in the dashboard under Calls → Voice settings.
@@ -60,6 +60,8 @@ Returns `201` with the agent: `id`, `object: "voice_agent"`, `name`, `enabled`, 
 **Bring your own agent.** An agent has a `kind`: `sendly` (the default, above), or the workspace's own agent: `custom_llm` (Sendly listens and speaks, your chat completions endpoint writes each reply), `sip` (Sendly connects the caller to your SIP address) or `websocket` (Sendly streams the call audio to your `wss://` server). Pass `kind` and a `connection` for that kind on create or update: `custom_llm` `{baseUrl, model, apiKey?, headers?}`, `sip` `{uri, transport?, mediaEncryption?, username?, password?, headers?}`, `websocket` `{url, audioFormat?, authToken?, customParameters?}`. Secrets are write-only: responses show `hasApiKey`, `hasPassword` or `hasAuthToken` instead, a secret left out of an update is kept, and `null` removes it. The response to creating your own agent (or switching a `sendly` agent to one) carries `signingSecret` once; store it, because Sendly signs every request to your agent with it in `X-Sendly-Signature: t=<unix>,v1=<hex HMAC-SHA256>`. `PATCH` with `{"rotateSigningSecret": true}` makes a new one (the old one stops working at once). The feature is switched on per workspace by Sendly support; until then these return `403 byo_agents_not_enabled`. A `sip` or `websocket` agent answers incoming calls only (`409 agent_kind_unsupported` from `POST /calls`). If your agent can't be reached, Sendly says one short line and transfers the caller to `tools.transferTo` or takes a message, and the call reads `agentFallback: true`. Full setup: https://sendly.live/docs/voice/bring-your-own-agent
 
 **Test the connection before a real call.** `POST /voice/agents/:id/test` (live key, `calls:write`; MCP `test_voice_agent`, CLI `sendly voice agents test`) reaches your own agent the way a call would, without placing one: `custom_llm` gets a signed, streamed chat completion, `websocket` a signed connection with a `start` marked `test: true`, about half a second of silence and a `stop`, and `sip` an `OPTIONS` request. Send no body to test the saved settings, or `{kind?, connection, instructions?}` to test settings before saving them (nothing is saved; `kind` is needed on a `sendly` agent). It answers `200` even when the test fails: check `ok`, show `message`, and read `outcome` (`ok`, `blocked_destination`, `unreachable`, `timeout`, `tls_failed`, `auth_required`, `auth_failed`, `not_found`, `rejected`, `bad_reply`; more may be added) and `steps` (`address`, `connect`, `login`, `reply`, each with `ok` and `detail`) for where it stopped. 10 tests a minute per workspace (`429 rate_limit_exceeded`); don't send an `Idempotency-Key`.
+
+**Forward calls to a person's phone.** `PUT /voice/numbers/:number/forwarding` (live key, `calls:write`; MCP `set_number_forwarding`, CLI `sendly voice numbers forwarding set`) with `forwardTo` (a US or Canadian phone, not a Sendly number) and optional `ringTimeoutSecs` (10 to 60, default 25), `callerId` (`caller` or `number`), `voicemail` (`{enabled, greeting}`, on by default) and `missedCallText` (`{enabled, body}`, off by default, body up to 320 characters). Saving replaces the settings and switches the number to `voiceMode: "forward"` at once, so real calls ring that phone: confirm it with the user first. `GET` reads the settings (`calls:read`) and `DELETE` stops forwarding, returning the number to `ring_dashboard`. The missed-call text is sent only when the number may text and the caller has not opted out, at normal SMS credits; the call's `forwarding` shows `outcome`, `voicemailTaken` and `missedCallText` (`status`, `reason`). Events `call.forwarded`, `call.missed` and `call.voicemail` fire. Until it is switched on for the workspace every route returns `404 forwarding_not_enabled`.
 
 **2. Register the from number's emergency address.** Use the street address where the number is actually used; ask the user for it and never invent one.
 
@@ -192,6 +194,28 @@ curl -X POST https://sendly.live/api/v1/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e
 
 Hands the caller on an incoming phone call in progress to another number, whatever kind of agent is on the call. Leave `to` out to use the agent's `tools.transferTo`; any other US or Canadian number needs calling out switched on for the workspace (`403 outbound_not_enabled` otherwise), and the workspace needs credits left (`402 insufficient_credits`). Returns `202` with the Call and `transfer: {to, status: "pending", failureReason: null}`. Poll `GET /calls/:id`: `transfer.status` becomes `completed` (the call ends with `hangupClass: "transferred"`) or `failed` with `failureReason` `busy` | `no_answer` | `declined` | `unavailable` | `unknown`, and the caller stays on the call. Refusals: `400 transfer_to_required` (no `to` and no transfer number on the agent), `400 invalid_request` (`to` malformed, outside the US and Canada, premium-rate, the dialled number or a number the agent answers), `409 call_not_active`, `409 call_not_transferable` (not an incoming phone call), `409 transfer_in_progress` (one is under way, or 3 attempts used).
 
+### Click-to-call: a person takes the call
+
+```bash
+curl -X POST https://sendly.live/api/v1/calls \
+  -H "Authorization: Bearer $SENDLY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to": "+15125550142", "connect": {"type": "phone", "number": "+15125550199"}}'
+```
+
+Send `connect` instead of `agentId` when a person, not an AI agent, should take the call. `connect.type` `phone` rings `connect.number` (the person's own phone; confirm it with them, never guess it) first, then dials `to` once they pick up; `browser` returns `join: {token, url, expiresAt}` for the Sendly calling client in their own web app (ten minutes; `POST /calls/:id/token` issues a new one for a browser that hasn't joined yet). `consent` is optional; `agentId`, `context`, `announceRecording` and `silenceTimeoutSecs` are refused. Calling hours (for `to`, and for `connect.number` in its own local time), the do-not-call list, lines and daily minutes apply, a browser call is charged at the outbound phone rate (2 credits a minute), and a `phone` call uses two lines, so it costs twice that (4 credits a minute) from the moment `to` answers and counts as two lines and twice its minutes toward the daily limit, and the Call has `handledBy: "dashboard"` and `connect: {type, number, answeredAt}`. Behind its own switch: `404 human_calls_not_enabled` until Sendly turns it on for the workspace. Token refusals: `409 call_not_joinable` (not a browser call), `409 call_ended`.
+
+### Schedule a click-to-call call
+
+```bash
+curl -X POST https://sendly.live/api/v1/calls \
+  -H "Authorization: Bearer $SENDLY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to": "+15125550142", "connect": {"type": "phone", "number": "+15125550199"}, "scheduledAt": "2026-12-02T15:00:00Z", "remindBySms": true}'
+```
+
+Add `scheduledAt` (ISO 8601 with a time zone, 2 minutes to 30 days ahead; `connect.type` `phone` only) to ring the person's phone later instead of now. Both numbers must be inside calling hours at that time (`422 outside_calling_hours` with `retryAt` otherwise). Returns `201` with `status: "scheduled"`, `scheduledAt` and `join: null`; nothing is dialled and no line is held until then. At that time every check runs again; a failing one ends the call without ringing, `failed` (`outside_calling_hours`, `insufficient_credits`, `lines_busy`, `daily_call_limit`, `setup_failed`) or `cancelled` (`do_not_call`, `calls_not_enabled`, `account_suspended`, `key_revoked`, `member_removed`, `permission_removed`), and it is never moved to a later time. Billing is the same as any ring-my-phone-first call. `remindBySms: true` texts their phone a reminder from `from` if nobody picks up. `POST /calls/:id/cancel` cancels it (`cancelled`, `hangupClass: "schedule_cancelled"`; again returns it unchanged), `PATCH /calls/:id` with only `{"scheduledAt": "..."}` moves it, and both answer `409 call_not_scheduled` once it has rung or ended. `GET /calls?status=scheduled` lists those waiting. Webhooks: `call.scheduled` (scheduled or moved, with `scheduled_at`) and `call.schedule_cancelled` (ended before ringing, `hangup_class` says why).
+
 ### Fetch the recording
 
 ```bash
@@ -211,6 +235,14 @@ curl https://sendly.live/api/v1/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f/recor
 ```
 
 `status` is `none` (recording off, or the call never connected), `recording`, `ready` or `failed`. `url` and `expiresAt` are non-null only when `ready`; the URL is signed and valid for 5 minutes, so download immediately rather than storing the link. Recordings are Ogg/Opus. Agent-handled calls are stereo: the agent on the left channel and the other party on the right (agent recordings made before 06:53 UTC on 15 September 2026 carry the same mix on both channels). A call between two people is one mix on both channels. Recording is switched on per workspace in the dashboard under Calls → Voice settings. The `call.recording.ready` webhook fires when it can be fetched.
+
+### Call notes and handover to a person (preview)
+
+Both are switched on per workspace by Sendly support. Until then the notes endpoints return `404 call_summaries_not_enabled` and sending `handover` on an agent returns `403 handover_not_enabled`.
+
+Call notes: `PATCH /voice/call-summaries` with `{"enabled": true}` (live key with `calls:write`, owner or admin) turns them on; `GET /voice/call-summaries` reads the setting. After each answered agent call, `GET /calls/:id/summary` returns `{object: "call_summary", callId, status, summary, callerIntent, outcome, nextSteps, sentiment, followUpAt, failureReason, completedAt}`. `status` is `pending`, `ready`, `skipped` (too short, or a person answered), `failed` or `none`; the text fields are set only when `ready`. `sentiment` is `positive`, `neutral`, `negative` or `mixed`. `GET /calls/:id` also carries `summary` while notes are on. The `call.summarized` webhook fires when notes are ready. Notes are free. Calls answered by a person in the dashboard have no transcript and get no notes.
+
+Handover: set `handover: {enabled, number, whenToHandOver}` on a `sendly` agent (`number` is a US or Canadian E.164 number the agent does not answer; `whenToHandOver` up to 1000 characters; `null` removes it). On an inbound phone call the agent puts the caller on hold, rings the number from the business number, briefs the person and connects them when they press 1 or say yes. If they decline, reach voicemail or don't answer within 25 seconds, the agent returns to the caller and offers a call back (takes a message) or a text. At most 2 handovers per call. `GET /calls/:id` then carries `handover: {to, status, reason, briefing, failureReason, acceptedBy, startedAt, connectedAt}`, the call ends with `hangupClass: "transferred"`, and `call.transferred` fires. `tools.transferTo` keeps working as before.
 
 ## Node.js SDK
 
@@ -341,6 +373,9 @@ Refusals are checked in roughly this order; fix the first one you hit.
 | `outbound_not_enabled` | 403 | Transfer `to` a number other than the agent's transfer number while calling out is off | Transfer to the agent's number, or ask Sendly to turn calling out on |
 | `call_not_active` / `call_not_transferable` | 409 | The call is not in progress, or is not an incoming phone call | Only transfer a live incoming phone call |
 | `transfer_in_progress` | 409 | A transfer is already under way, or the call has had 3 attempts | Watch `transfer.status` on `GET /calls/:id` |
+| `human_calls_not_enabled` | 404 | `connect` sent, and click-to-call is off for the workspace | Ask Sendly to turn it on, or place an agent call |
+| `call_not_joinable` / `call_ended` | 409 | Join token asked for a call not placed with `connect.type` `browser`, or one that has ended | Only browser click-to-call calls that are still live take a new token |
+| `call_not_scheduled` | 409 | Cancel or move asked for a call that has already rung or ended | End a live call with `POST /calls/:id/hangup` |
 | `voice_internal_error` | 500 | Something went wrong on the platform | Retry once; report if it persists |
 
 ### Setting up numbers and agents
